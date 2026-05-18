@@ -228,6 +228,8 @@ async def _search_keyword(page: Page, keyword: str, max_items: int, max_idle_rou
         str: 保存的文件路径
     '''
     search_input = page.get_by_role("textbox", name="搜索小红书")
+    if await search_input.count() <= 0:
+        search_input = page.get_by_role("textbox", name="搜索或输入任何问题")
     await search_input.fill(keyword)
     await search_input.press("Enter")
 

@@ -5,8 +5,8 @@ import brain
 
 # 可修改配置
 KEYWORD = "羽毛球鞋" # 搜索关键词[***脚本参数***]
-MAX_ITEMS = 5 # 最大爬取数量[***内部配置***]
-HEADLESS = True # 是否无头模式[***内部配置***]
+MAX_ITEMS = 50 # 最大爬取数量[***内部配置***]
+HEADLESS = False # 是否无头模式[***内部配置***]
 MAX_CONCURRENCY = 5 # 并行抓取关键词数量上限[***内部配置***]
 MAX_PROMPT_TOKENS = 250000 # 大模型输入预算上限[***内部配置***]
 ANALYZE_MAX_CONCURRENCY = 4 # 关键词级分析并发上限[***内部配置***]
