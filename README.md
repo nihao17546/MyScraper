@@ -35,6 +35,8 @@ LLM_MODEL=your_model_name
 
 默认执行完整流程：先派生关键词，再做统一登录预检，再并行爬取，最后统一分析。
 
+`explore` 模式的样本来源固定为小红书综合排序结果，不额外限制时间窗口（即不启用额外发布时间筛选）。
+
 使用位置参数传入“探索方向”：
 
 ```bash
@@ -61,11 +63,34 @@ CLI 当前只保留一个参数：
 
 其余运行配置为脚本内部常量（`main.py`）：
 
+说明：`explore` 模式的排序口径常量 `RANKING_MODE` 定义在 `scrape.py`（非 `main.py`）。
+
 - `MAX_ITEMS`：每个关键词最大爬取数量（默认 `30`）
 - `HEADLESS`：抓取阶段是否无头模式（默认 `True`）
 - `MAX_CONCURRENCY`：并行抓取关键词上限（默认 `5`）
 - `MAX_PROMPT_TOKENS`：单次提示词输入预算上限（默认 `250000`）
 - `ANALYZE_MAX_CONCURRENCY`：关键词级分析并发上限（默认 `4`）
+
+## Explore 模式快速验收
+
+用于快速确认 `explore` 双阶段链路与产物结构是否符合预期。
+
+执行命令：
+
+```bash
+uv run python main.py --mode explore "开放探索"
+```
+
+预期结果（按运行顺序检查）：
+
+- 控制台出现候选关键词日志（例如候选数量、候选词列表或候选阶段启动信息）。
+- 控制台出现快筛/深验阶段日志（例如快筛抓取、TopN 进入深验、深验降级提示等）。
+- `future/` 目录新增同一时间戳的两类产物：
+  - `analysis_explore_*.raw.json`
+  - `analysis_explore_*.md`
+- 打开最新 `analysis_explore_*.raw.json`，应至少包含以下关键字段：
+  - `meta.ranking_mode`（预期值：`xhs_comprehensive_default`）
+  - `keyword_results`（关键词级评分结果列表）
 
 ## 5. 输出目录与文件
 

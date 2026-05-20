@@ -8,8 +8,8 @@ from playwright.async_api import BrowserContext, Locator, async_playwright, Page
     TimeoutError as PlaywrightTimeoutError, Browser, ViewportSize
 
 # 可修改配置
-MAX_COMMENTS = 10 # 最大爬取评论数量
-MAX_REPLIES = 10 # 最大爬取回复数量
+MAX_COMMENTS = 50 # 最大爬取评论数量
+MAX_REPLIES = 50 # 最大爬取回复数量
 
 MAX_IDLE_ROUNDS = 3 # 最大空闲轮次
 MAX_IDLE_REPLY_ROUNDS = 3 # 最大空闲回复轮次
@@ -19,7 +19,16 @@ MAX_IDLE_COMMENT_ROUNDS = 3 # 最大空闲评论轮次
 STATE_PATH = "state.json" # 登录态保存路径
 DATA_PATH = "data/" # 数据保存路径
 URL = "https://www.xiaohongshu.com/explore" # 首页URL
-TIME_FILTER = ["一天内", "一周内", "半年内", "不限"] # 发布时间筛选（暂未使用）
+TIME_FILTER = ["一天内", "一周内", "半年内", "不限"] # 发布时间筛选选项（当前流程不启用）
+RANKING_MODE = "xhs_comprehensive_default" # 排序口径固定为小红书综合排序（不额外加时间筛选）
+
+def get_ranking_mode() -> str:
+    '''
+    返回当前抓取样本使用的排序口径标识
+    Returns:
+        str: 排序口径标识
+    '''
+    return RANKING_MODE
 
 async def _need_login(page: Page) -> bool:
     '''
@@ -232,6 +241,8 @@ async def _search_keyword(page: Page, keyword: str, max_items: int, max_idle_rou
         search_input = page.get_by_role("textbox", name="搜索或输入任何问题")
     await search_input.fill(keyword)
     await search_input.press("Enter")
+    # 当前任务固定使用小红书“综合排序”作为样本来源，且不启用额外发布时间筛选。
+    print(f"当前排序口径：小红书综合排序（mode={get_ranking_mode()}）")
 
     # filter_button = page.locator("div").filter(
     #     has_text=re.compile(r"^筛选$")

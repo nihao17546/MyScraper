@@ -1,5 +1,6 @@
 import asyncio
 import json
+import math
 import os
 from datetime import datetime
 from pathlib import Path
@@ -10,6 +11,21 @@ from openai import OpenAI
 SYSTEM_PROMPT = """
 你是数据分析专家。请严格按用户给定 schema 输出 JSON。
 """
+
+# 开放探索候选词的通用兜底词池：
+# 当 LLM 调用异常或返回空结果时，回退到该列表，确保探索流程可继续。
+DEFAULT_OPEN_WORLD_CANDIDATES: list[str] = [
+    "副业增收",
+    "技能变现",
+    "知识付费",
+    "线上课程",
+    "训练营",
+    "陪跑服务",
+    "一对一咨询",
+    "职业转型",
+    "效率工具付费",
+    "社群会员",
+]
 
 load_dotenv()
 
@@ -392,3 +408,427 @@ def generate_keywords(keyword: str) -> list[str]:
 
     result = _call_llm_json(prompt)
     return result.get("keywords", [])
+
+
+def generate_candidate_keywords_open_world(seed: str, max_candidates: int = 60) -> list[str]:
+    '''
+    基于种子词，生成“全行业开放探索”的付费意愿候选关键词。
+    Args:
+        seed: 用户输入的种子词
+        max_candidates: 最多返回的候选词数量
+    Returns:
+        list[str]: 去重并截断后的关键词列表
+    '''
+    prompt = f"""
+你是商业机会挖掘专家。请围绕“全行业开放探索付费意愿关键词”任务，
+基于用户种子词生成候选关键词，用于后续在多行业场景中探索真实的付费需求信号。
+
+规则：
+1) 关键词应覆盖不同人群、场景、痛点、目标结果与消费动机，不局限单一行业。
+2) 关键词优先体现“愿意付费/已付费/准备付费”的意图线索。
+3) 仅输出 JSON：{{"keywords": ["关键词1", "关键词2", ...]}}，不要额外解释。
+4) 输出必须可被 json.loads 解析。
+5) 关键词允许多样化，但应尽量简洁、可检索、语义清晰。
+
+【种子词】
+{seed}
+""".strip()
+
+    limit = max(0, max_candidates)
+    # max_candidates 非正数时，无需继续处理，直接返回空结果。
+    if limit <= 0:
+        return []
+
+    try:
+        result = _call_llm_json(prompt)
+    except Exception:
+        # LLM 服务异常时，回退到通用种子词，保证候选池非空且流程不中断。
+        return DEFAULT_OPEN_WORLD_CANDIDATES[:limit]
+
+    raw_keywords = result.get("keywords", [])
+    if not isinstance(raw_keywords, list):
+        raw_keywords = []
+
+    cleaned_keywords: list[str] = []
+    seen: set[str] = set()
+    for item in raw_keywords:
+        # 只保留非空字符串，确保下游检索词可直接使用。
+        if not isinstance(item, str):
+            continue
+        keyword = item.strip()
+        if not keyword:
+            continue
+        # 按原顺序去重，避免重复调用浪费配额。
+        if keyword in seen:
+            continue
+        seen.add(keyword)
+        cleaned_keywords.append(keyword)
+        if len(cleaned_keywords) >= limit:
+            break
+
+    # 结果为空时同样回退默认词池，避免探索流程出现空候选。
+    if not cleaned_keywords:
+        return DEFAULT_OPEN_WORLD_CANDIDATES[:limit]
+
+    return cleaned_keywords
+
+
+def grade_from_score(score: int) -> str:
+    '''
+    根据评分进行快速分档。
+    Args:
+        score: 0-100 区间的整型评分
+    Returns:
+        str: 中文档位标签
+    '''
+    # 采用从高到低的阈值判断，保证边界值行为稳定可预期。
+    if score >= 80:
+        return "优先做"
+    if score >= 60:
+        return "可做但需优化切入点"
+    if score >= 40:
+        return "谨慎观察"
+    return "暂不投入"
+
+
+def pick_top_keywords_by_score(
+    scored_keywords: list[dict[str, Any]],
+    top_n: int,
+) -> list[dict[str, Any]]:
+    '''
+    从候选关键词中选出 score 最高的前 N 条。
+    Args:
+        scored_keywords: 含 score 字段的关键词字典列表
+        top_n: 返回数量上限
+    Returns:
+        list[dict[str, Any]]: 按 score 倒序并截断后的结果
+    '''
+    # top_n 非正数时直接返回空列表，避免不必要排序。
+    if top_n <= 0:
+        return []
+
+    # 将 score 统一转换为可比较数值；无法解析时按 0 处理，保证异常输入不抛错。
+    def _parse_score(item: dict[str, Any]) -> float:
+        raw_score = item.get("score", 0)
+        try:
+            score = float(raw_score)
+        except (TypeError, ValueError):
+            return 0.0
+        # NaN / +Inf / -Inf 不参与有效排序，统一按 0 处理。
+        if not math.isfinite(score):
+            return 0.0
+        return score
+
+    # 以 score 为主键倒序排序，对 None/空串/非数字等异常值保持稳健。
+    sorted_items = sorted(
+        scored_keywords,
+        key=_parse_score,
+        reverse=True,
+    )
+    return sorted_items[:top_n]
+
+
+def build_risk_flags(score: int, confidence: float, competition_level: str) -> list[str]:
+    '''
+    根据分数、置信度与竞争强度生成风险标签。
+    Args:
+        score: 关键词评分（0-100）
+        confidence: 置信度（0-1）
+        competition_level: 竞争强度（如 low/medium/high/red_ocean）
+    Returns:
+        list[str]: 风险标签列表
+    '''
+    flags: list[str] = []
+
+    # 统一做稳健解析，避免上游类型波动导致此处抛错。
+    try:
+        normalized_score = int(score)
+    except (TypeError, ValueError):
+        normalized_score = 0
+
+    try:
+        normalized_confidence = float(confidence)
+    except (TypeError, ValueError):
+        normalized_confidence = 0.0
+    normalized_confidence = max(0.0, min(1.0, normalized_confidence))
+
+    competition = str(competition_level or "").strip().lower()
+
+    # 高分但低置信，属于“看起来好但证据不足”的典型风险。
+    if normalized_score >= 80 and normalized_confidence < 0.6:
+        flags.append("high_score_low_confidence")
+    if normalized_confidence < 0.4:
+        flags.append("data_sparse")
+    if competition in {"high", "red_ocean"}:
+        flags.append("competition_red_ocean")
+    if normalized_confidence < 0.3:
+        flags.append("need_manual_review")
+
+    return flags
+
+
+def build_quick_screen_scores(
+    keywords: list[str],
+    keyword_paths: list[str],
+) -> list[dict[str, Any]]:
+    '''
+    快筛阶段最小实现：基于样本量产出可排序的关键词分数与置信度。
+    Args:
+        keywords: 关键词列表
+        keyword_paths: 与关键词一一对应的数据文件路径
+    Returns:
+        list[dict[str, Any]]: 供探索报告聚合使用的快筛结果
+    '''
+    if len(keywords) != len(keyword_paths):
+        raise ValueError("keywords 与 keyword_paths 长度不一致，无法快筛评分。")
+
+    scores: list[dict[str, Any]] = []
+    for keyword, path in zip(keywords, keyword_paths):
+        # 快筛仅追求最小可用：读取样本量并映射到可比较分数。
+        try:
+            sample_count = len(_read_jsonl(path))
+        except Exception:
+            sample_count = 0
+
+        # 不设置固定起步分，确保零样本可落到低档（例如 0 分）。
+        score = min(100, max(0, sample_count * 2))
+        confidence = round(min(1.0, sample_count / 30), 2)
+        # 快筛阶段先给出“最小可用”的三级评分结构，避免下游长期空壳。
+        baseline_audience_scores = [
+            {
+                "audience_label": "泛付费意向人群",
+                "score": score,
+                "reason": "快筛基线人群评分，后续可被深验结果覆盖。",
+            }
+        ]
+        baseline_scenario_scores = [
+            {
+                "scenario_label": "通用消费决策场景",
+                "score": score,
+                "reason": "快筛基线场景评分，后续可被深验结果覆盖。",
+            }
+        ]
+        scores.append(
+            {
+                "keyword": keyword,
+                "score": score,
+                "confidence": confidence,
+                "competition_level": "unknown",
+                "decision_reason": f"快筛样本数={sample_count}，用于第一轮排序。",
+                "sample_count": sample_count,
+                "audience_scores": baseline_audience_scores,
+                "scenario_scores": baseline_scenario_scores,
+            }
+        )
+    return scores
+
+
+def _ensure_non_empty_dimension_scores(
+    items: Any,
+    label_key: str,
+    default_label: str,
+) -> list[dict[str, Any]]:
+    '''
+    将人群/场景评分规范为“结构完整且非空”的列表。
+    Args:
+        items: 原始评分结构
+        label_key: 标签字段名（audience_label/scenario_label）
+        default_label: 缺省回填标签
+    Returns:
+        list[dict[str, Any]]: 可直接用于报告输出的评分列表
+    '''
+    normalized: list[dict[str, Any]] = []
+    if isinstance(items, list):
+        for raw in items:
+            if not isinstance(raw, dict):
+                continue
+            label = raw.get(label_key, "")
+            if not isinstance(label, str) or not label.strip():
+                continue
+            try:
+                score = float(raw.get("score", 0))
+            except (TypeError, ValueError):
+                score = 0.0
+            if not math.isfinite(score):
+                score = 0.0
+            item = dict(raw)
+            item[label_key] = label.strip()
+            item["score"] = score
+            normalized.append(item)
+
+    if normalized:
+        return normalized
+
+    # 缺省回填：保证下游推荐摘要与前端展示至少有一条可读基线数据。
+    return [
+        {
+            label_key: default_label,
+            "score": 50.0,
+            "reason": "缺少细分评分数据，使用基线默认值兜底。",
+        }
+    ]
+
+
+def _pick_best_label_by_score(items: Any, label_key: str) -> str:
+    '''
+    从候选列表中按 score 选出最佳标签，缺键时安全降级为空字符串。
+    Args:
+        items: 候选项列表（每项通常包含 score 与标签字段）
+        label_key: 标签字段名（如 audience_label/scenario_label）
+    Returns:
+        str: 分值最高项的标签；不可用时返回空字符串
+    '''
+    if not isinstance(items, list):
+        return ""
+
+    best_item: dict[str, Any] | None = None
+    best_score = float("-inf")
+    for raw in items:
+        if not isinstance(raw, dict):
+            continue
+        try:
+            score = float(raw.get("score", 0))
+        except (TypeError, ValueError):
+            score = 0.0
+        if not math.isfinite(score):
+            score = 0.0
+        if best_item is None or score > best_score:
+            best_item = raw
+            best_score = score
+
+    if not best_item:
+        return ""
+    label = best_item.get(label_key, "")
+    return label if isinstance(label, str) else ""
+
+
+def build_exploration_decision_report(
+    seed: str,
+    quick_scores: list[dict[str, Any]],
+    deep_report: dict[str, Any],
+    ranking_mode: str,
+    candidate_count: int | None = None,
+    quick_screen_top_n: int | None = None,
+) -> dict[str, Any]:
+    '''
+    构建探索模式决策报告，聚合快筛与深验结果。
+    Args:
+        seed: 用户输入的探索种子词
+        quick_scores: 快筛评分结果
+        deep_report: 深验阶段报告（signals/overall_strategy）
+        ranking_mode: 检索排序口径标识
+        candidate_count: 阶段1候选池总量（可显式传入口径）
+        quick_screen_top_n: 快筛阶段入围深验的 TopN 规模（可选）
+    Returns:
+        dict[str, Any]: 探索模式结构化报告
+    '''
+    keyword_results: list[dict[str, Any]] = []
+    for item in quick_scores:
+        keyword = str(item.get("keyword", "")).strip()
+        if not keyword:
+            continue
+
+        # score 可能来自脏数据（如 inf/-inf/nan/超大指数），统一稳健降级为 0。
+        try:
+            raw_score = float(item.get("score", 0))
+        except (TypeError, ValueError, OverflowError):
+            raw_score = 0.0
+        if not math.isfinite(raw_score):
+            score = 0
+        else:
+            try:
+                score = int(raw_score)
+            except (TypeError, ValueError, OverflowError):
+                score = 0
+
+        try:
+            confidence = float(item.get("confidence", 0.0))
+        except (TypeError, ValueError):
+            confidence = 0.0
+        confidence = max(0.0, min(1.0, confidence))
+
+        competition_level = str(item.get("competition_level", "unknown"))
+        risk_flags = build_risk_flags(score, confidence, competition_level)
+        audience_scores = _ensure_non_empty_dimension_scores(
+            item.get("audience_scores"),
+            label_key="audience_label",
+            default_label="泛付费意向人群",
+        )
+        scenario_scores = _ensure_non_empty_dimension_scores(
+            item.get("scenario_scores"),
+            label_key="scenario_label",
+            default_label="通用消费决策场景",
+        )
+        keyword_results.append(
+            {
+                "keyword": keyword,
+                "score": score,
+                "grade": grade_from_score(score),
+                "confidence": confidence,
+                "risk_flags": risk_flags,
+                "audience_scores": audience_scores,
+                "scenario_scores": scenario_scores,
+                "decision_reason": item.get("decision_reason", ""),
+            }
+        )
+
+    # 报告默认按 score 倒序，便于主流程直接取 TopN。
+    keyword_results = pick_top_keywords_by_score(keyword_results, top_n=len(keyword_results))
+
+    top_recommendations: list[dict[str, Any]] = []
+    for row in keyword_results[:3]:
+        audience_scores = row.get("audience_scores", [])
+        scenario_scores = row.get("scenario_scores", [])
+        # 按 score 选最优项，并对缺键/异常结构做容错，避免 KeyError。
+        best_audience = _pick_best_label_by_score(audience_scores, "audience_label")
+        best_scenario = _pick_best_label_by_score(scenario_scores, "scenario_label")
+        first_offer_hint = str(
+            deep_report.get("overall_strategy", {}).get("first_offer", "")
+        )
+        top_recommendations.append(
+            {
+                "keyword": row.get("keyword", ""),
+                "best_audience": best_audience,
+                "best_scenario": best_scenario,
+                "first_offer_hint": first_offer_hint,
+            }
+        )
+
+    try:
+        normalized_candidate_count = int(candidate_count) if candidate_count is not None else len(keyword_results)
+    except (TypeError, ValueError):
+        normalized_candidate_count = len(keyword_results)
+    normalized_candidate_count = max(0, normalized_candidate_count)
+
+    try:
+        normalized_quick_screen_top_n = (
+            int(quick_screen_top_n)
+            if quick_screen_top_n is not None
+            else min(10, len(keyword_results))
+        )
+    except (TypeError, ValueError):
+        normalized_quick_screen_top_n = min(10, len(keyword_results))
+    normalized_quick_screen_top_n = max(0, normalized_quick_screen_top_n)
+
+    return {
+        "meta": {
+            "mode": "explore",
+            "seed": seed,
+            "ranking_mode": ranking_mode,
+            # candidate_count 表示阶段1候选池规模，优先采用调用方显式传入口径。
+            "candidate_count": normalized_candidate_count,
+            "quick_screen_top_n": normalized_quick_screen_top_n,
+            "generated_at": datetime.now().isoformat(timespec="seconds"),
+        },
+        "keyword_results": keyword_results,
+        "top_recommendations": top_recommendations,
+        "signals": deep_report.get("signals", []),
+        "overall_strategy": deep_report.get(
+            "overall_strategy",
+            {
+                "positioning": "",
+                "first_offer": "",
+                "conversion_path": [],
+            },
+        ),
+    }
