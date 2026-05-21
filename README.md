@@ -1,6 +1,6 @@
 # MyScraper
 
-基于 Playwright 的小红书关键词爬虫，支持自动抓取笔记、评论与回复，并在抓取完成后自动调用大模型生成分析报告。
+基于 **CloakBrowser**（隐身 Chromium，API 与 Playwright 异步接口兼容）的小红书关键词爬虫，支持自动抓取笔记、评论与回复，并在抓取完成后自动调用大模型生成分析报告。
 
 当前流程：
 - `main.py`：执行爬取 + 调用 `brain.analyze_data_multi_stage(...)` 分析
@@ -16,6 +16,8 @@
 ```bash
 uv sync
 ```
+
+首次运行爬虫时，**CloakBrowser** 会在联网条件下自动下载隐身 Chromium 二进制（体积较大，默认缓存在用户目录下的 `.cloakbrowser`），一般只需等待一次。
 
 ## 2. 配置 `.env`（LLM）
 
@@ -86,11 +88,11 @@ uv run python main.py --mode explore "开放探索"
 - 控制台出现候选关键词日志（例如候选数量、候选词列表或候选阶段启动信息）。
 - 控制台出现快筛/深验阶段日志（例如快筛抓取、TopN 进入深验、深验降级提示等）。
 - `future/` 目录新增同一时间戳的两类产物：
-  - `analysis_explore_*.raw.json`
-  - `analysis_explore_*.md`
+    - `analysis_explore_*.raw.json`
+    - `analysis_explore_*.md`
 - 打开最新 `analysis_explore_*.raw.json`，应至少包含以下关键字段：
-  - `meta.ranking_mode`（预期值：`xhs_comprehensive_default`）
-  - `keyword_results`（关键词级评分结果列表）
+    - `meta.ranking_mode`（预期值：`xhs_comprehensive_default`）
+    - `keyword_results`（关键词级评分结果列表）
 
 ## 5. 输出目录与文件
 
@@ -220,8 +222,8 @@ xhs_20260512_200406_网球_15.jsonl
 4. 按 `analyze_max_concurrency` 对关键词分析任务并行执行（关键词内批次仍串行）
 5. 对每个关键词分批结果先归并，再跨关键词全局归并
 6. 结果补充 `meta` 后保存为：
-   - `future/*.raw.json`
-   - `future/*.md`
+    - `future/*.raw.json`
+    - `future/*.md`
 
 提示：
 - 通过分批策略可降低超长输入导致的空输出风险
@@ -245,7 +247,7 @@ xhs_20260512_200406_网球_15.jsonl
 
 ## 10. 调试说明
 
-可开启 Playwright 调试环境变量：
+可开启 Playwright 兼容的调试环境变量（底层仍走 Playwright 驱动协议）：
 
 ```bash
 PWDEBUG=1 uv run python main.py 网球

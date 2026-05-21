@@ -4,8 +4,17 @@ from datetime import datetime
 import json
 import os
 import re
-from playwright.async_api import BrowserContext, Locator, async_playwright, Page, \
-    TimeoutError as PlaywrightTimeoutError, Browser, ViewportSize
+
+from cloakbrowser import launch_async
+# CloakBrowser 自带隐身 Chromium；以下类型与超时异常仍来自 Playwright 异步 API（官方兼容层）
+from playwright.async_api import (
+    Browser,
+    BrowserContext,
+    Locator,
+    Page,
+    TimeoutError as PlaywrightTimeoutError,
+    ViewportSize,
+)
 
 # 可修改配置
 MAX_COMMENTS = 50 # 最大爬取评论数量
@@ -155,7 +164,7 @@ async def _login_by_msg(page: Page):
     ok = await _wait_login_success(page)
     if not ok:
         raise RuntimeError("登录未成功，请检查验证码或页面选择器")
-    
+
     # Step7: 保存登录信息
     print(">>>登录成功")
     await _save_login_info(STATE_PATH,page)
@@ -166,28 +175,25 @@ async def ensure_login_ready(headless: bool) -> None:
     Args:
         headless: 是否无头模式
     '''
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(
-            channel="chrome",
-            headless=headless,
-            slow_mo=50,
-            #args=["--auto-open-devtools-for-tabs"]
-            #args=["--remote-debugging-port=9111"]
-        )
-        try:
-            context = await _load_login_info(STATE_PATH, browser)
-            page = await context.new_page()
-            await page.goto(URL)
+    # CloakBrowser：不再使用本机 Chrome channel，由库分发隐身 Chromium 二进制
+    browser = await launch_async(
+        headless=headless,
+        slow_mo=50,
+        humanize=True,  # 更接近真人的鼠标/键盘/滚动，降低行为侧风控概率
+    )
+    try:
+        context = await _load_login_info(STATE_PATH, browser)
+        page = await context.new_page()
+        await page.goto(URL)
 
-            if await _need_login(page):
-                print("登录态失效，开始统一登录")
-                await _login_by_msg(page)
-                print("统一登录成功，已保存登录态")
-            else:
-                print("登录态有效，无需重新登录")
-        finally:
-            # await browser.close()
-            pass
+        if await _need_login(page):
+            print("登录态失效，开始统一登录")
+            await _login_by_msg(page)
+            print("统一登录成功，已保存登录态")
+        else:
+            print("登录态有效，无需重新登录")
+    finally:
+        await browser.close()
 
 def _safe_filename(text: str) -> str:
     '''
@@ -256,7 +262,7 @@ async def _search_keyword(page: Page, keyword: str, max_items: int, max_idle_rou
 
     # 爬取数据
     items = await _iter_notes(page, max_items=max_items, max_idle_rounds=max_idle_rounds)
-    
+
     # 保存数据
     saved_path = _save_items_to_jsonl(items, keyword, max_items)
     print(f"已保存 {len(items)} 条到: {saved_path}")
@@ -301,7 +307,7 @@ async def _iter_notes(page, max_items, max_comments=MAX_COMMENTS, max_idle_round
     '''
     print(f"开始爬取笔记...(最大爬取数量: {max_items})\n")
     await page.wait_for_selector(".feeds-container section.note-item")
-    
+
     seen_ids = set()
     results = []
     idle_rounds = 0
@@ -456,13 +462,13 @@ async def _get_comment_list(page: Page, note_id: str, max_comments: int = MAX_CO
         before_comment_count = len(comment_list)
 
         while i < comment_count:
-            comment_dom = comment_doms.nth(i)   
+            comment_dom = comment_doms.nth(i)
             i += 1 # 更新index
 
             comment_id = await comment_dom.locator("div.comment-item").first.get_attribute("id")
             if comment_id == "" or comment_id in seen_comment_ids:
                 continue
-            
+
             # 获取comment_id
             seen_comment_ids.add(comment_id)
 
@@ -489,10 +495,10 @@ async def _get_comment_list(page: Page, note_id: str, max_comments: int = MAX_CO
             comment_reply_count = ""
             if await reply_dom.count() > 0:
                 comment_reply_count = (await reply_dom.inner_text()).strip()
-            
+
             # 回复列表
             reply_list = await _get_reply_list(page, comment_dom, comment_id, max_replies=MAX_REPLIES)
-            
+
             comment_list.append({
                 "note_id": note_id,
                 "index": len(comment_list)+1,
@@ -507,7 +513,7 @@ async def _get_comment_list(page: Page, note_id: str, max_comments: int = MAX_CO
 
             if len(comment_list) >= max_comments:
                 break
-            
+
             # 滚动加载更多
             await comment_dom.scroll_into_view_if_needed()
             await page.wait_for_timeout(1000)
@@ -536,10 +542,10 @@ async def _get_reply_list(page: Page, comment_dom: Locator, comment_id: str, max
     reply_container = comment_dom.locator("div.reply-container")
     if await reply_container.count() == 0:
         return []
-    
+
     idle_reply_rounds = 0
     reply_list = []
-    seen_reply_ids = set()  
+    seen_reply_ids = set()
     i = 0
     while len(reply_list) < max_replies and idle_reply_rounds < max_idle_reply_rounds:
         reply_doms = comment_dom.locator("div.comment-item.comment-item-sub")
@@ -567,7 +573,7 @@ async def _get_reply_list(page: Page, comment_dom: Locator, comment_id: str, max
             reply_content = ""
             if await content_dom.count() > 0:
                 reply_content = (await content_dom.inner_text()).strip()
-            
+
             # 点赞数量
             like_dom = reply_dom.locator("div.like span.count").first
             reply_like_count = ""
@@ -611,14 +617,12 @@ async def scrape_xhs(keyword: str, max_items: int, headless: bool) -> str:
     Returns:
         str: 保存文件的完整路径
     '''
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(
-            channel="chrome",
-            headless=headless, 
-            slow_mo=50,
-            # args=["--auto-open-devtools-for-tabs"]
-        )
-
+    browser = await launch_async(
+        headless=headless,
+        slow_mo=50,
+        humanize=True,
+    )
+    try:
         context = await _load_login_info(STATE_PATH, browser)
         page = await context.new_page()
         await page.goto(URL)
@@ -636,3 +640,5 @@ async def scrape_xhs(keyword: str, max_items: int, headless: bool) -> str:
             max_idle_rounds=MAX_IDLE_ROUNDS,
         )
         return saved_path
+    finally:
+        await browser.close()
